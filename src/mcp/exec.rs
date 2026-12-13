@@ -79,6 +79,7 @@ impl Editor {
                     requested: false,
                     settled: false,
                     asked: Instant::now(),
+                    after: self.game.frame_no,
                     #[cfg(target_arch = "wasm32")]
                     readback: None,
                 },
@@ -114,6 +115,20 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
+            "frame_shot" => self.mcp_frame_shot(a).map(|_| {
+                Step::Wait(
+                    Op::Shot {
+                        save: s(a, "path").map(PathBuf::from),
+                        requested: false,
+                        settled: false,
+                        asked: Instant::now(),
+                        after: self.game.frame_no,
+                        #[cfg(target_arch = "wasm32")]
+                        readback: None,
+                    },
+                    Duration::from_secs(40),
+                )
+            }),
             #[cfg(not(target_arch = "wasm32"))]
             "open_place" => self.mcp_open_place(a),
             "open_roblox_place" => self.mcp_open_roblox(a),
@@ -1055,6 +1070,122 @@ impl Editor {
         Ok(ToolResult::text("Camera moved"))
     }
 
+    /// Places the editor camera where it sees the target (`frame_shot`): the
+    /// first of 4 elevations x 12 bearings, starting at the preferred bearing,
+    /// from which the target's centre and most of its corners aren't hidden by
+    /// another visible part or by solid terrain. Falls back to the view that
+    /// saw the most.
+    fn mcp_frame_shot(&mut self, a: &J) -> R<()> {
+        use glam::Vec3;
+        let doc = &self.game.doc;
+        let (lo, hi, own) = match (s(a, "target"), a.get("point").and_then(|p| p.as_array())) {
+            (Some(path), _) => {
+                let r = self.mcp_resolve(path)?;
+                let (lo, hi) = crate::toolbox::insert::aabb(&doc.dom, &[r]).ok_or("the target has no parts to frame")?;
+                let mut own = std::collections::HashSet::new();
+                let mut stack = vec![r];
+                while let Some(x) = stack.pop() {
+                    own.insert(x);
+                    if let Some(i) = doc.dom.get_by_ref(x) {
+                        stack.extend_from_slice(i.children());
+                    }
+                }
+                (lo, hi, own)
+            }
+            (None, Some(p)) => {
+                let v: Vec<f32> = p.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+                let [x, y, z] = v[..] else { return Err("point: [x, y, z]".into()) };
+                let r = num(a, "radius").unwrap_or(8.0).max(0.5) as f32;
+                (Vec3::new(x, y, z) - r, Vec3::new(x, y, z) + r, Default::default())
+            }
+            _ => return Err("give target (an instance path) or point ([x, y, z])".into()),
+        };
+        let centre = (lo + hi) * 0.5;
+        let half = (hi - lo) * 0.5;
+        let radius = half.length().max(1.0);
+        let dist = (radius * 2.4 + 10.0).clamp(14.0, 900.0);
+        let fov = self.game.cam.fov_deg.to_radians();
+        let dist = dist.max(radius / (fov * 0.5).tan() * 1.15);
+        let samples = [
+            centre,
+            centre + Vec3::new(half.x, half.y, half.z) * 0.7,
+            centre + Vec3::new(-half.x, half.y, -half.z) * 0.7,
+            centre + Vec3::new(half.x, half.y, -half.z) * 0.7,
+            centre + Vec3::new(-half.x, half.y, half.z) * 0.7,
+        ];
+        let voxels = self.game.terrain_drawn.as_ref().map(|(_, _, v)| v);
+        let hidden = |from: Vec3, to: Vec3| -> bool {
+            let d = to - from;
+            let len = d.length();
+            if len < 1e-3 {
+                return false;
+            }
+            let dir = d / len;
+            let ray = rustudio_core::math::Ray { origin: from, dir };
+            let mut blocked = false;
+            self.game.scene.raycast_candidates(from, dir, len - 0.5, |_i, sp, max_t| {
+                if blocked || own.contains(&sp.r) || sp.draw.alpha <= 0.02 {
+                    return max_t;
+                }
+                if let Some((t, _)) = self.ray_part(&ray, sp) {
+                    if t > 0.0 && t < len - 0.5 {
+                        blocked = true;
+                        return 0.0;
+                    }
+                }
+                max_t
+            });
+            if blocked {
+                return true;
+            }
+            // Terrain: a march through the voxels, past the target's own volume.
+            let Some(v) = voxels else { return false };
+            let start = radius.min(len) * 0.6;
+            let mut t = start;
+            while t < len - 1.0 {
+                let p = from + dir * t;
+                let c = (p / rustudio_core::terrain::VOXEL).floor();
+                let (m, occ) = v.get(c.x as i32, c.y as i32, c.z as i32);
+                if m != 0 && !rustudio_core::terrain::is_water(m) && occ > 0.5 {
+                    return true;
+                }
+                t += 2.0;
+            }
+            false
+        };
+        let cur = self.game.cam.forward();
+        let bearing0 = num(a, "bearing").map(|b| (b as f32).to_radians()).unwrap_or_else(|| (-cur.x).atan2(-cur.z));
+        let mut best: Option<(usize, Vec3)> = None;
+        'search: for elev in [32.0f32, 52.0, 16.0, 72.0] {
+            for k in 0..12 {
+                // The preferred bearing first, then 30 degrees either side, then 60, ...
+                let step = ((k + 1) / 2) as f32 * std::f32::consts::TAU / 12.0;
+                let b = bearing0 + if k % 2 == 1 { step } else { -step };
+                let e = elev.to_radians();
+                // The camera looks along (-sin b, ., -cos b), so it sits the other way.
+                let back = Vec3::new(b.sin() * e.cos(), e.sin(), b.cos() * e.cos());
+                let eye = centre + back * dist;
+                if !hidden(centre, eye) {
+                    let seen = 1 + samples[1..].iter().filter(|p| !hidden(**p, eye)).count();
+                    if best.is_none_or(|(n, _)| seen > n) {
+                        best = Some((seen, eye));
+                    }
+                    if seen >= 4 {
+                        break 'search;
+                    }
+                }
+            }
+        }
+        let eye = best.map(|(_, e)| e).unwrap_or(centre + Vec3::new(0.0, 0.6, 0.8).normalize() * dist);
+        let look = (centre - eye).normalize();
+        let cam = &mut self.game.cam;
+        cam.pos = eye;
+        cam.yaw = (-look.x).atan2(-look.z);
+        cam.pitch = look.y.clamp(-1.0, 1.0).asin();
+        cam.focus = centre;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------- places
 
     fn mcp_may_replace(&mut self, a: &J) -> R<()> {
@@ -1556,9 +1687,9 @@ impl Editor {
                 Some(r)
             }
             #[cfg(not(target_arch = "wasm32"))]
-            Op::Shot { save, requested, settled, asked } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked),
+            Op::Shot { save, requested, settled, asked, after } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after),
             #[cfg(target_arch = "wasm32")]
-            Op::Shot { save, requested, settled, asked, readback } => {
+            Op::Shot { save, requested, settled, asked, readback, .. } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
             }
             Op::Play { want } => {
@@ -1892,13 +2023,19 @@ impl Editor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant) -> Option<ToolResult> {
+    fn mcp_poll_shot(&mut self, ctx: &egui::Context, save: Option<PathBuf>, requested: &mut bool, settled: &mut bool, asked: Instant, after: u64) -> Option<ToolResult> {
         // Never submit GPU readback / screenshot commands while iOS or Android
         // is suspended with no surface.
         if self.app_suspended {
             return None;
         }
         if !*requested {
+            // read_frame returns the last frame drawn: wait for two drawn after
+            // the request, so a change made in the same call is in it.
+            if self.game.frame_no < after + 2 {
+                ctx.request_repaint();
+                return None;
+            }
             let ready = self.game.viewport_rect.is_positive()
                 && !self.place_loading()
                 && self.game.draw_cache.waiting.is_empty()

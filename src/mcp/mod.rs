@@ -260,6 +260,9 @@ pub(crate) enum Op {
         requested: bool,
         settled: bool,
         asked: Instant,
+        /// `Game::frame_no` when asked: the shot is a frame drawn after it,
+        /// so a camera moved in the same call (frame_shot) is in the picture.
+        after: u64,
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },

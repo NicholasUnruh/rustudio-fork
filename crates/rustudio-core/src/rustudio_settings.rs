@@ -1345,7 +1345,11 @@ fn choice_default(key: &str) -> Option<&'static str> {
             _ => None,
         };
     }
-    (key == "quality" && weak_gpu()).then_some("automatic")
+    // Studio's frame-rate manager is on by default (RenderSettings.EnableFRM,
+    // "Defaults to true"), so its editor viewport lowers quality to hold the
+    // frame rate; manual full quality held big places near 17 fps on an
+    // integrated GPU (Momentum Mile: 147k parts, 3,019 lights).
+    (key == "quality").then_some("automatic")
 }
 
 pub fn performance_choice(key: &str) -> usize {

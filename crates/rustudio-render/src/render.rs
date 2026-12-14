@@ -7682,7 +7682,7 @@ impl Renderer {
 
     /// Triangles of each level of detail mesh `index` holds, finest first.
     pub fn mesh_lod_triangles(&self, index: u32) -> Vec<u32> {
-        let Some(mesh) = self.meshes.get(index as usize) else {
+        let Some(mesh) = self.meshes.get(index as usize + BUILTIN_MESHES) else {
             return Vec::new();
         };
         match &mesh.lod_offsets {

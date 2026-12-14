@@ -115,6 +115,8 @@ impl Editor {
             #[cfg(not(target_arch = "wasm32"))]
             "send_input" => self.mcp_send_input(a),
             "set_camera" => self.mcp_set_camera(a).map(Into::into),
+            #[cfg(not(target_arch = "wasm32"))]
+            "shot_path" => self.mcp_shot_path(a),
             "frame_shot" => self.mcp_frame_shot(a).map(|_| {
                 Step::Wait(
                     Op::Shot {
@@ -1177,13 +1179,77 @@ impl Editor {
             }
         }
         let eye = best.map(|(_, e)| e).unwrap_or(centre + Vec3::new(0.0, 0.6, 0.8).normalize() * dist);
-        let look = (centre - eye).normalize();
+        self.aim_camera(eye, centre);
+        Ok(())
+    }
+
+    /// Puts the editor camera at `eye` looking at `at`.
+    fn aim_camera(&mut self, eye: glam::Vec3, at: glam::Vec3) {
+        let look = (at - eye).normalize_or(glam::Vec3::NEG_Z);
         let cam = &mut self.game.cam;
         cam.pos = eye;
         cam.yaw = (-look.x).atan2(-look.z);
         cam.pitch = look.y.clamp(-1.0, 1.0).asin();
-        cam.focus = centre;
-        Ok(())
+        cam.focus = at;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_shot_path(&mut self, a: &J) -> R<Step> {
+        let v3 = |p: Option<&J>| -> Option<glam::Vec3> {
+            let v: Vec<f32> = p?.as_array()?.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
+            let [x, y, z] = v[..] else { return None };
+            Some(glam::Vec3::new(x, y, z))
+        };
+        let list = a.get("poses").and_then(|p| p.as_array()).ok_or("poses: a list of {position, look_at}")?;
+        let poses: Vec<(glam::Vec3, glam::Vec3)> = list
+            .iter()
+            .enumerate()
+            .map(|(i, p)| match (v3(p.get("position")), v3(p.get("look_at"))) {
+                (Some(e), Some(l)) => Ok((e, l)),
+                _ => Err(format!("pose {i}: needs position and look_at, each [x, y, z]")),
+            })
+            .collect::<R<_>>()?;
+        if poses.is_empty() || poses.len() > 3000 {
+            return Err("give 1 to 3000 poses".into());
+        }
+        let dir = path_arg(a, "dir")?;
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let (eye, at) = poses[0];
+        self.aim_camera(eye, at);
+        let wait = Duration::from_secs(60 + 3 * poses.len() as u64);
+        Ok(Step::Wait(Op::ShotPath { poses, dir, next: 0, after: self.game.frame_no }, wait))
+    }
+
+    /// One `shot_path` step: saves the pose on screen once it is drawn, then
+    /// moves to the next; the summary when the last is saved.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn mcp_poll_shot_path(&mut self, ctx: &egui::Context, poses: &[(glam::Vec3, glam::Vec3)], dir: &Path, next: &mut usize, after: &mut u64) -> Option<ToolResult> {
+        if self.app_suspended || self.game.frame_no < *after + 2 {
+            ctx.request_repaint();
+            return None;
+        }
+        let frame = self.game.renderer.as_ref().zip(self.game.render_state.as_ref()).and_then(|(r, rs)| r.read_frame(rs));
+        let Some((w, h, mut rgba)) = frame else {
+            return Some(ToolResult::error("The view's pixels couldn't be read back"));
+        };
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let file = dir.join(format!("{:04}.png", *next));
+        match image::RgbaImage::from_raw(w, h, rgba).map(|img| img.save(&file)) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Some(ToolResult::error(format!("{}: {e}", file.display()))),
+            None => return Some(ToolResult::error("The view's pixels didn't make an image")),
+        }
+        *next += 1;
+        if *next == poses.len() {
+            return Some(ToolResult::text(format!("{} frames of {w}x{h} saved to {}", poses.len(), dir.display())));
+        }
+        let (eye, at) = poses[*next];
+        self.aim_camera(eye, at);
+        *after = self.game.frame_no;
+        ctx.request_repaint();
+        None
     }
 
     // ---------------------------------------------------------------- places
@@ -1688,6 +1754,8 @@ impl Editor {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Op::Shot { save, requested, settled, asked, after } => self.mcp_poll_shot(ctx, save.clone(), requested, settled, *asked, *after),
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::ShotPath { poses, dir, next, after } => self.mcp_poll_shot_path(ctx, poses, dir, next, after),
             #[cfg(target_arch = "wasm32")]
             Op::Shot { save, requested, settled, asked, readback, .. } => {
                 self.mcp_poll_shot_web(ctx, save.clone(), requested, settled, *asked, readback)
@@ -1956,6 +2024,8 @@ impl Editor {
                 r.is_error = true;
                 r
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Op::ShotPath { next, poses, dir, .. } => ToolResult::error(format!("shot_path ran out of time after {next} of {} frames (saved in {})", poses.len(), dir.display())),
             Op::Shot { .. } => ToolResult::error(if self.app_suspended {
                 "The screenshot didn't come back because Rustudio is in the background; bring Rustudio to the foreground and retry"
             } else {

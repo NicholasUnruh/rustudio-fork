@@ -266,6 +266,10 @@ pub(crate) enum Op {
         #[cfg(target_arch = "wasm32")]
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
+    /// `shot_path`: one frame per camera pose into `dir`; `next` is the pose
+    /// on screen, saved once two frames are drawn after `after`.
+    #[cfg(not(target_arch = "wasm32"))]
+    ShotPath { poses: Vec<(glam::Vec3, glam::Vec3)>, dir: PathBuf, next: usize, after: u64 },
     Play { want: bool },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).

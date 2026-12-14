@@ -67,6 +67,8 @@ impl Editor {
             "bee_inspect" | "bee_open" | "bee_edit" | "bee_sample" | "bee_seek" | "bee_clip" =>
                 self.mcp_writable().and_then(|_| self.mcp_bee(tool, a)).map(|j| ToolResult::text(j.to_string()).into()),
             "session_info" => Ok(self.mcp_session_info().into()),
+            "gpu_memory" => self.mcp_gpu_memory(a).map(Into::into),
+            "mesh_cost" => self.mcp_mesh_cost(a).map(Into::into),
             "get_tree" => self.mcp_get_tree(a).map(Into::into),
             "get_properties" => self.mcp_get_properties(a).map(Into::into),
             "get_source" => self.mcp_get_source(a).map(Into::into),
@@ -936,6 +938,68 @@ impl Editor {
             self.plugins.unload(p.id);
             Ok(ToolResult::text(format!("Unloading {} at the next frame", p.name)))
         }
+    }
+
+    fn mcp_mesh_cost(&self, a: &J) -> R<ToolResult> {
+        let renderer = self.game.renderer.as_ref().ok_or("The viewport has no renderer yet")?;
+        let top = a.get("top").and_then(|t| t.as_u64()).unwrap_or(30) as usize;
+        struct Row {
+            parts: u64,
+            lods: Vec<u32>,
+            example: Ref,
+        }
+        let mut meshes: std::collections::HashMap<&str, Row> = Default::default();
+        for part in &self.game.scene.parts {
+            let Some(asset) = &part.mesh_asset else { continue };
+            let row = meshes.entry(asset.id.as_str()).or_insert_with(|| Row {
+                parts: 0,
+                lods: self.game.meshes.loaded(&asset.id).map(|m| renderer.mesh_lod_triangles(m.index)).unwrap_or_default(),
+                example: part.r,
+            });
+            row.parts += 1;
+        }
+        let full = |row: &Row| row.parts * u64::from(row.lods.first().copied().unwrap_or(0));
+        let unloaded = meshes.values().filter(|row| row.lods.is_empty()).count();
+        let total: u64 = meshes.values().map(full).sum();
+        let mut rows: Vec<_> = meshes.iter().filter(|(_, row)| !row.lods.is_empty()).collect();
+        rows.sort_by_key(|(_, row)| std::cmp::Reverse(full(row)));
+        Ok(ToolResult::json(&json!({
+            "meshes": meshes.len(),
+            "unloaded": unloaded,
+            "mesh_parts": meshes.values().map(|row| row.parts).sum::<u64>(),
+            "triangles_at_full_detail": total,
+            "top": rows.iter().take(top).map(|(id, row)| json!({
+                "mesh": id,
+                "example": tree::path(&self.game.doc, row.example),
+                "parts": row.parts,
+                "triangles": row.lods[0],
+                "coarser_levels": row.lods[1..],
+                "parts_x_triangles": full(row),
+            })).collect::<Vec<_>>(),
+        })))
+    }
+
+    fn mcp_gpu_memory(&self, a: &J) -> R<ToolResult> {
+        let rs = self.game.render_state.as_ref().ok_or("The viewport has no GPU device yet")?;
+        let report = rs.device.generate_allocator_report().ok_or("This graphics backend doesn't report its allocations")?;
+        let top = a.get("top").and_then(|t| t.as_u64()).unwrap_or(30) as usize;
+        // (labels that differ only by a trailing number are one kind: "shadow map 3")
+        let mut groups: std::collections::HashMap<&str, (u64, u64)> = Default::default();
+        for alloc in &report.allocations {
+            let kind = alloc.name.trim_end_matches(|c: char| c.is_ascii_digit() || c == ' ' || c == '#');
+            let g = groups.entry(if kind.is_empty() { "(unlabelled)" } else { kind }).or_default();
+            g.0 += 1;
+            g.1 += alloc.size;
+        }
+        let mut groups: Vec<_> = groups.into_iter().collect();
+        groups.sort_by_key(|(_, (_, bytes))| std::cmp::Reverse(*bytes));
+        let mb = |b: u64| (b as f64 / 1048576.0 * 10.0).round() / 10.0;
+        Ok(ToolResult::json(&json!({
+            "allocated_mb": mb(report.total_allocated_bytes),
+            "reserved_mb": mb(report.total_reserved_bytes),
+            "allocations": report.allocations.len(),
+            "groups": groups.iter().take(top).map(|(name, (count, bytes))| json!({ "label": name, "count": count, "mb": mb(*bytes) })).collect::<Vec<_>>(),
+        })))
     }
 
     fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {

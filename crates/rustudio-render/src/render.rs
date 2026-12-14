@@ -7680,6 +7680,17 @@ impl Renderer {
         }
     }
 
+    /// Triangles of each level of detail mesh `index` holds, finest first.
+    pub fn mesh_lod_triangles(&self, index: u32) -> Vec<u32> {
+        let Some(mesh) = self.meshes.get(index as usize) else {
+            return Vec::new();
+        };
+        match &mesh.lod_offsets {
+            Some(offsets) if offsets.len() > 1 => offsets.windows(2).map(|w| (w[1] - w[0]) / 3).collect(),
+            _ => vec![mesh.count / 3],
+        }
+    }
+
     /// Triangles in the drawn terrain chunks.
     pub fn terrain_triangles(&self) -> usize {
         self.terrain_chunks.values().map(|c| c.count as usize / 3).sum()

@@ -7734,11 +7734,11 @@ impl Renderer {
         if layer >= self.materials.capacity || self.materials.size != target_size {
             let _grow = rustudio_core::bench::scope("mat_layer_grow");
             let need = layer + 1;
-            let cap = if (low_vram || cfg!(any(target_os = "ios", target_os = "android"))) && need > 16 {
-                need.div_ceil(8) * 8
-            } else {
-                need.next_power_of_two().max(4)
-            };
+            // Past 16 layers the arrays grow in steps, not by doubling: at
+            // 16 MB a layer, a place with 70 materials held 128 layers, 900 MB
+            // of them never used (system RAM on an integrated GPU).
+            let step = if low_vram || cfg!(any(target_os = "ios", target_os = "android")) { 8 } else { 16 };
+            let cap = if need > 16 { need.div_ceil(step) * step } else { need.next_power_of_two().max(4) };
             let param_layers = self.materials.param_layers;
             let params = std::mem::take(&mut self.materials.params);
             let mut grown = MaterialArrays::with_params(device, target_size, cap, param_layers, params);

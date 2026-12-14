@@ -3270,7 +3270,8 @@ impl Game {
                     let doc = &self.doc;
                     self.automatic_quality.enter_place(doc.id, || match &doc.cloud {
                         Some(cloud) if cloud.place_id != 0 => Some(format!("place:{}", cloud.place_id)),
-                        _ => doc.path.as_ref().map(|p| p.display().to_string()),
+                        // (canonical: the same file opened from another folder is the same place)
+                        _ => doc.path.as_ref().map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).display().to_string()),
                     });
                     self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
                 }

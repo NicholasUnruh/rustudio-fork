@@ -356,14 +356,17 @@ impl Automatic {
         self.averages.push(average);
         let row = usize::from(self.level - 1);
         let render_average = self.render_times.mean();
-        let render_bound = render_average > average * 0.625;
+        // Rendering is the cause when it is most of the frame, or when it
+        // alone is over the level's budget: a 136 ms frame with 56 ms of
+        // GPU scene (the rest loading) stayed at level 17 as "not render".
+        let render_bound = render_average > average * 0.625 || render_average > TARGET_MS[row];
         let fast_drop_ms = if cfg!(any(target_os = "ios", target_os = "android")) { 38.0 } else { 60.0 };
         if self.level > 1 && average > fast_drop_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
                 // Far over budget, a level at a time took a minute of 150 ms
                 // frames to reach one that draws: several levels go at once.
-                let levels = ((average / TARGET_MS[row]) as u8).saturating_sub(1).clamp(1, 4);
+                let levels = ((render_average / TARGET_MS[row]).round() as u8).saturating_sub(1).clamp(1, 4);
                 self.step(false, true, levels);
                 return;
             }
@@ -590,6 +593,16 @@ mod tests {
         assert_eq!(again.level, START_LEVEL - 1);
         // Clean up global in-memory setting.
         rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
+    }
+
+    #[test]
+    fn rendering_over_its_budget_lowers_quality_whatever_else_is_slow() {
+        let mut automatic = Automatic::default();
+        automatic.level = 17;
+        for _ in 0..5 {
+            automatic.observe(136.0, Some(56.0));
+        }
+        assert_eq!(automatic.level, 15);
     }
 
     #[test]

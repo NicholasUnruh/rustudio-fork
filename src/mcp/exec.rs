@@ -108,7 +108,7 @@ impl Editor {
             "undo" | "redo" => self.mcp_writable().and_then(|_| self.mcp_undo(tool == "undo")).map(Into::into),
             #[cfg(not(target_arch = "wasm32"))]
             "load_plugin" | "reload_plugin" | "unload_plugin" => self.mcp_plugin(tool, a).map(Into::into),
-            "ui_action" => self.mcp_ui_action(a).map(Into::into),
+            "ui_action" => self.mcp_ui_action(a),
             "play" => self.mcp_play(a),
             "stop" => self.mcp_stop(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -938,7 +938,7 @@ impl Editor {
         }
     }
 
-    fn mcp_ui_action(&mut self, a: &J) -> R<ToolResult> {
+    fn mcp_ui_action(&mut self, a: &J) -> R<Step> {
         let name = req(a, "action")?;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(t) = crate::plugin_host::Trigger::parse(name) {
@@ -946,14 +946,15 @@ impl Editor {
                 crate::plugin_host::Trigger::Button(tb, b) => self.plugin_harness_click(&tb, &b),
                 t => self.plugins.trigger(t),
             }
-            return Ok(ToolResult::text(format!("Fired {name}")));
+            return Ok(ToolResult::text(format!("Fired {name}")).into());
         }
         let (enabled, _) = self.action_state(name);
         if !enabled {
             return Err(format!("{name:?} isn't available now (unknown, or greyed out in this state)"));
         }
-        self.run_action(name);
-        Ok(ToolResult::text(format!("Ran {name}")))
+        // (the menus' handler, not `run_action`: that one knows only the
+        // edit actions, so "exit" and "close_place" answered "Ran" and did nothing)
+        Ok(Step::Wait(Op::UiAction { name: name.to_owned() }, Duration::from_secs(10)))
     }
 
     // ---------------------------------------------------------------- play
@@ -1571,6 +1572,10 @@ impl Editor {
                 None
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Op::UiAction { name } => {
+                self.ui_action(ctx, name);
+                Some(ToolResult::text(format!("Ran {name}")))
+            }
             Op::Input { until } => (self.harness.run.now().unwrap_or(f32::MAX) >= *until).then(|| ToolResult::text("Input sent")),
             #[cfg(target_arch = "wasm32")]
             Op::Input { .. } => Some(ToolResult::error("send_input is unavailable on web")),
@@ -1830,6 +1835,7 @@ impl Editor {
             } else {
                 "The screenshot didn't come back"
             }),
+            Op::UiAction { name } => ToolResult::error(format!("{name} didn't run: the window drew no frame in 10 seconds")),
             Op::Play { want: true } => ToolResult::error(format!("Play didn't start in 2 minutes ({}); read_output may say why", self.mcp_mode())),
             Op::Play { want: false } => ToolResult::error("Play didn't stop in a minute"),
             Op::Input { .. } => ToolResult::error("The input wasn't all sent in time"),

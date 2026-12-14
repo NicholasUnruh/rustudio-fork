@@ -264,6 +264,8 @@ pub(crate) enum Op {
         readback: Option<Receiver<Result<(u32, u32, Vec<u8>), String>>>,
     },
     Play { want: bool },
+    /// `ui_action`: run on the next frame, where the menus' own handler has its context.
+    UiAction { name: String },
     Input { until: f32 },
     /// A place opening (live: a Team Create join).
     Load { live: bool, frames: u32 },

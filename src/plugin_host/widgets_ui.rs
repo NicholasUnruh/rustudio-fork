@@ -1531,18 +1531,14 @@ impl Editor {
                             || self.plugin_ui.core_adornment_at(p, 14.0)))
             })
         };
-        let pointer = resp
-            .hover_pos()
-            .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
-            .or_else(|| {
-                if resp.sense.interactive() {
-                    btn_or_touch_pos.filter(|p| rect.contains(*p) && on_vp_layer(*p))
-                } else {
-                    None
-                }
-            })
-            .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
-            .filter(|p| rect.contains(*p));
+        let pointer = if let Some(p) = btn_or_touch_pos {
+            (resp.sense.interactive() && rect.contains(p) && on_vp_layer(p)).then_some(p)
+        } else {
+            resp.hover_pos()
+                .or_else(|| resp.interact_pointer_pos().filter(|p| on_vp_layer(*p)))
+                .or_else(|| if self.toolbox_drag_in_live() { ctx.pointer_hover_pos() } else { None })
+                .filter(|p| rect.contains(*p))
+        };
         // Fire UserInputService.WindowFocused / WindowFocusReleased on OS
         // focus transitions, and re-fire WindowFocused when returning to the
         // 3D viewport after a DockWidgetPluginGui released focus (plugins like
@@ -1649,11 +1645,16 @@ impl Editor {
         if (primary_pressed || self.plugin_ui.handle_press) && sync_handle_hit {
             adorn_hot = true;
             adorn_handles = true;
-        } else if primary_pressed && is_touch && !over_adorn && !self.plugin_ui.handle_press {
-            // Clear stale touch-lift hover state when tapping empty viewport
-            // space so camera orbit is not falsely blocked.
-            adorn_hot = false;
-            adorn_handles = false;
+        } else if primary_pressed && is_touch && !self.plugin_ui.handle_press {
+            // Clear stale touch-lift hover state on a fresh tap so tapping a
+            // non-handle adornment or empty viewport never inherits an earlier
+            // handle press or falsely blocks camera orbit.
+            if !sync_handle_hit {
+                adorn_handles = false;
+            }
+            if !over_adorn {
+                adorn_hot = false;
+            }
         }
         let mut took = gui_took || over_gui || sync_handle_hit || (adorn_hot && pointer.is_some());
         let direct_plugin_control = gui_took
@@ -1669,7 +1670,8 @@ impl Editor {
         } else if direct_plugin_control && self.mobile_ui.look_touch.is_none() {
             self.plugin_ui.adorn_or_gui_taken = true;
         }
-        if active && pointer.is_some() && !over_gui {
+        let touch_look_orbiting = self.mobile_ui.look_touch_engaged;
+        if active && pointer.is_some() && !over_gui && !touch_look_orbiting {
             let q = &mut self.plugin_ui.queue;
             let (presses, moved) = ctx.input(|i| {
                 let p: Vec<(egui::PointerButton, bool)> = i
@@ -1795,7 +1797,7 @@ impl Editor {
                 gp: false,
             });
         }
-        if !(active && pointer.is_some() && !over_gui) {
+        if !(active && pointer.is_some() && !over_gui && !touch_look_orbiting) {
             // (a release outside still ends a press the mouse had)
             for i in 0..2 {
                 let down = ctx.input(|inp| {
@@ -1807,11 +1809,18 @@ impl Editor {
                 });
                 if self.plugin_ui.view_buttons[i] && !down {
                     self.plugin_ui.view_buttons[i] = false;
-                    self.plugin_ui
-                        .queue
-                        .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    if i == 0 && std::mem::take(&mut self.plugin_ui.handle_press) {
+                        self.plugin_ui.late.push(In::Mouse("Button1Up", None));
+                    } else {
+                        self.plugin_ui
+                            .queue
+                            .push(In::Mouse(if i == 0 { "Button1Up" } else { "Button2Up" }, None));
+                    }
                 }
             }
+        }
+        if !primary_down {
+            self.plugin_ui.handle_press = false;
         }
         took
     }

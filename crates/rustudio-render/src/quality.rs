@@ -218,9 +218,31 @@ pub struct Automatic {
     last_up: bool,
     step_hill: [f32; 21],
     gpu_key: Option<String>,
+    /// The open place (`enter_place`): its document and the key its level is saved under.
+    place: Option<(u64, Option<String>)>,
 }
 
 const AUTO_QUALITY_KEY: &str = "auto_quality_level";
+/// Places whose learned level is kept, most recent first.
+const SAVED_PLACES: usize = 24;
+
+/// The levels learned on `gpu`, a place key each, most recent first.
+fn saved_places(gpu: &str) -> Vec<(String, u8)> {
+    let Some(saved) = rustudio_core::rustudio_settings::saved_value(AUTO_QUALITY_KEY) else {
+        return Vec::new();
+    };
+    if saved.get("gpu").and_then(|v| v.as_str()) != Some(gpu) {
+        return Vec::new();
+    }
+    let places = saved.get("places").and_then(|v| v.as_array()).map(Vec::as_slice).unwrap_or_default();
+    places
+        .iter()
+        .filter_map(|p| {
+            let level = u8::try_from(p.get(1)?.as_u64()?).ok().filter(|l| (1..=MAX_LEVEL).contains(l))?;
+            Some((p.get(0)?.as_str()?.to_owned(), level))
+        })
+        .collect()
+}
 
 fn max_auto_level() -> u8 {
     if cfg!(target_arch = "wasm32") {
@@ -252,6 +274,7 @@ impl Default for Automatic {
             last_up: false,
             step_hill: [1.0; 21],
             gpu_key: None,
+            place: None,
         }
     }
 }
@@ -276,6 +299,29 @@ impl Automatic {
         }
         me.gpu_key = Some(gpu_name.to_owned());
         me
+    }
+
+    /// Tells the ladder which place is open (`key`: its Roblox place id or
+    /// file path, None for an unsaved one; asked only when `doc` changes).
+    /// A place seen before starts at the level learned on it instead of the
+    /// last place's: a heavy place opened after a light one began at the
+    /// light one's level, and spent its first seconds far over budget.
+    pub fn enter_place(&mut self, doc: u64, key: impl FnOnce() -> Option<String>) {
+        if self.place.as_ref().is_some_and(|(d, _)| *d == doc) {
+            return;
+        }
+        let key = key();
+        let learned = self.gpu_key.as_deref().zip(key.as_deref()).and_then(|(gpu, key)| {
+            saved_places(gpu).into_iter().find(|(k, _)| k == key).map(|(_, level)| level)
+        });
+        self.place = Some((doc, key));
+        if let Some(level) = learned {
+            self.level = level.clamp(1, max_auto_level());
+            self.times = History::default();
+            self.averages = History::default();
+            self.render_times = History::default();
+            self.over_budget = 0;
+        }
     }
 
     pub fn profile(&self) -> Profile {
@@ -315,7 +361,10 @@ impl Automatic {
         if self.level > 1 && average > fast_drop_ms && render_bound {
             self.over_budget = self.over_budget.saturating_add(1);
             if self.over_budget == 5 {
-                self.step(false, true);
+                // Far over budget, a level at a time took a minute of 150 ms
+                // frames to reach one that draws: several levels go at once.
+                let levels = ((average / TARGET_MS[row]) as u8).saturating_sub(1).clamp(1, 4);
+                self.step(false, true, levels);
                 return;
             }
         } else {
@@ -343,25 +392,25 @@ impl Automatic {
             && average > target_ms + 2.0
             && render_bound
         {
-            self.step(false, false);
+            self.step(false, false, 1);
         } else if self.up_delay == 0
             && self.level < max_level
             && render_average < (next_target_ms * 0.8 - self.step_hill[row + 1]).max(if cfg!(any(target_os = "ios", target_os = "android")) { 14.5 } else { 17.5 })
         {
-            self.step(true, false);
+            self.step(true, false, 1);
         }
     }
 
-    fn step(&mut self, up: bool, fast: bool) {
+    fn step(&mut self, up: bool, fast: bool, levels: u8) {
         let previous = self.level;
+        let next = if up { self.level + 1 } else { self.level.saturating_sub(levels).max(1) };
         if std::env::var_os("RUSTUDIO_QUALITY_TRACE").is_some() {
-            let next = if up { self.level + 1 } else { self.level - 1 };
             eprintln!(
                 "render quality {} -> {next} (frame {:.2} ms, render {:.2} ms, fast={fast})",
                 self.level, self.times.mean(), self.render_times.mean(),
             );
         }
-        self.level = if up { self.level + 1 } else { self.level - 1 };
+        self.level = next;
         self.times = History::default();
         self.averages = History::default();
         self.render_times = History::default();
@@ -382,9 +431,15 @@ impl Automatic {
         self.last_up = up;
         if self.level != previous {
             if let Some(gpu) = self.gpu_key.as_deref() {
+                let mut places = saved_places(gpu);
+                if let Some((_, Some(key))) = &self.place {
+                    places.retain(|(k, _)| k != key);
+                    places.insert(0, (key.clone(), self.level));
+                    places.truncate(SAVED_PLACES);
+                }
                 rustudio_core::rustudio_settings::set(
                     AUTO_QUALITY_KEY,
-                    Some(serde_json::json!({ "gpu": gpu, "level": self.level })),
+                    Some(serde_json::json!({ "gpu": gpu, "level": self.level, "places": places })),
                 );
             }
         }
@@ -512,7 +567,38 @@ mod tests {
         let other = Automatic::for_gpu("TestGPU-Beta");
         assert_eq!(other.level, START_LEVEL);
 
+        // A place keeps its own learned level (same test: the setting is global).
+        rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
+        let mut heavy = Automatic::for_gpu("TestGPU-Places");
+        heavy.enter_place(1, || Some("heavy.rbxl".into()));
+        for _ in 0..5 {
+            heavy.observe(80.0, None);
+        }
+        assert_eq!(heavy.level, START_LEVEL - 1);
+        // Another place raises the GPU's last level.
+        let mut light = Automatic::for_gpu("TestGPU-Places");
+        light.enter_place(2, || Some("light.rbxl".into()));
+        light.step(true, false, 1);
+        light.step(true, false, 1);
+        assert_eq!(light.level, START_LEVEL + 1);
+        // The heavy place comes back at its own level, a new one at the GPU's.
+        let mut again = Automatic::for_gpu("TestGPU-Places");
+        assert_eq!(again.level, START_LEVEL + 1);
+        again.enter_place(3, || Some("heavy.rbxl".into()));
+        assert_eq!(again.level, START_LEVEL - 1);
+        again.enter_place(4, || Some("new.rbxl".into()));
+        assert_eq!(again.level, START_LEVEL - 1);
         // Clean up global in-memory setting.
         rustudio_core::rustudio_settings::set(AUTO_QUALITY_KEY, None);
+    }
+
+    #[test]
+    fn far_over_budget_drops_several_levels() {
+        let mut automatic = Automatic::default();
+        automatic.level = 17;
+        for _ in 0..5 {
+            automatic.observe(140.0, None);
+        }
+        assert_eq!(automatic.level, 13);
     }
 }

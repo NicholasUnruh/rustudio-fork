@@ -3267,6 +3267,11 @@ impl Game {
                 if playing == was_playing {
                     let ms = now.duration_since(last).as_secs_f32() * 1_000.0;
                     let render_ms = gpu_ms.map(|gpu| gpu.max(self.quality_cpu_ms));
+                    let doc = &self.doc;
+                    self.automatic_quality.enter_place(doc.id, || match &doc.cloud {
+                        Some(cloud) if cloud.place_id != 0 => Some(format!("place:{}", cloud.place_id)),
+                        _ => doc.path.as_ref().map(|p| p.display().to_string()),
+                    });
                     self.automatic_quality.observe(if playing { ms.min(500.0) } else { ms }, render_ms);
                 }
             }
